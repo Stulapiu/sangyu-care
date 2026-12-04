@@ -105,6 +105,12 @@
             我听到的是
           </div>
           <div class="tx" id="saidText" contenteditable="true" spellcheck="false"></div>
+          <div class="polish-note" id="polishNote" hidden>
+            <span class="pn-ico">✓</span>
+            <span class="pn-t">已按上下文改正 <b id="pnCount">1</b> 处同音字</span>
+            <button type="button" class="pn-btn" id="pnToggle">看原文</button>
+            <div class="pn-orig" id="pnOrig" hidden></div>
+          </div>
           <div style="font-size:12px;color:var(--slate-l);margin-top:6px">如果有听错的地方，您可以直接点这里改</div>
         </div>
 
@@ -129,7 +135,11 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 9.6h3.2L12 5.4v13.2L7.2 14.4H4V9.6Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M15.6 9a4.2 4.2 0 0 1 0 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
             再听一遍
           </button>
-          <button class="btn btn--amber" id="btnGoProgress">看看进度</button>
+          <button class="btn btn--ghost" id="btnGoProgress">看看进度</button>
+          <button class="btn btn--amber" id="btnNewReport">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><rect x="9.2" y="3.4" width="5.6" height="10.4" rx="2.8" stroke="currentColor" stroke-width="1.7"/><path d="M6 11.4a6 6 0 0 0 12 0M12 17.4V20.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+            再说一件事
+          </button>
         </div>
         <div class="speak-hint" id="speakHint">
           <span class="eq"><i></i><i></i><i></i></span>

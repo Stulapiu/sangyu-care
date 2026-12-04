@@ -34,7 +34,9 @@
       b.classList.toggle('on', b.dataset.roleBtn === next);
     });
     uidLabel.textContent = COPY[next].label;
-    uidHint.textContent = COPY[next].hint;
+    uidHint.textContent = DEMO
+      ? '演示模式：直接点上面的身份卡即可进入，不用输编号和密码'
+      : COPY[next].hint;
     uid.placeholder = COPY[next].ph;
     // 免登录提示只对老人端显示
     if (hint) hint.style.display = next === 'elder' ? '' : 'none';
@@ -43,10 +45,32 @@
     uid.focus({ preventScroll: true });
   }
 
+  /* 演示直通：链接带 ?demo=1 时，点身份卡就直接进，不用输编号和密码。
+     扫码看演示的评委、现场答辩都不必记演示账号。 */
+  const DEMO = (() => {
+    try { return new URLSearchParams(location.search).get('demo') === '1'; } catch (e) { return false; }
+  })();
+
+  function demoEnter(r) {
+    const ok = r === 'admin'
+      ? SY.login(SY_DATA.accounts.admin.id, SY_DATA.accounts.admin.password, 'admin', true)
+      : (function () {
+          const e0 = SY.elders()[0];
+          return e0 ? SY.login(e0.id, e0.password, 'elder', true) : { ok: false };
+        })();
+    if (!ok || !ok.ok) { showError('演示账号不可用，请手动输入'); return; }
+    submit.classList.add('loading');
+    submit.querySelector('.txt').textContent = '演 示 直 通';
+    setTimeout(() => {
+      location.href = (r === 'elder' ? 'elder.html' : 'admin.html') + (location.hash || '');
+    }, 300);
+  }
+
   roleBox.querySelectorAll('[data-role-btn]').forEach(btn => {
     btn.addEventListener('click', () => {
-      if (btn.dataset.roleBtn === role) return;
+      if (btn.dataset.roleBtn === role && !DEMO) return;
       setRole(btn.dataset.roleBtn);
+      if (DEMO) demoEnter(btn.dataset.roleBtn);
     });
   });
 
@@ -96,24 +120,39 @@
       }
       submit.querySelector('.txt').textContent = '验 证 通 过';
       setTimeout(() => {
-        location.href = role === 'elder' ? 'elder.html' : 'admin.html';
+        location.href = (role === 'elder' ? 'elder.html' : 'admin.html') + (location.hash || '');
       }, 260);
     }, 420);
   });
 
   [uid, pwd].forEach(el => el.addEventListener('input', hideError));
 
-  /* 已登录则直接进入：老人端长期保留，社区端只在当前标签页有效 */
+  /* 已登录则直接进入：老人端长期保留，社区端只在当前标签页有效。
+     ★ 带 ?role= 进来时只认这个角色 ★
+     否则同一个浏览器里登过老人端（localStorage 长期免登录），
+     再从社区端入口进来会被拽回老人端页面，演示时两端不断串台。 */
+  const wantRole = (new URLSearchParams(location.search).get('role') || '').toLowerCase();
   const e = SY.touchSession ? SY.touchSession('elder') : SY.session('elder');
   const a = SY.session('admin');
   const last = SY.lastRole ? SY.lastRole() : 'elder';
-  if (e && SY.elderById(e.id) && (last === 'elder' || !a)) {
+  const elderAlive = !!(e && SY.elderById(e.id));
+
+  if (wantRole === 'admin') {
+    if (a) location.replace('admin.html' + (location.hash || ''));
+    else { setRole('admin', true); uid.focus({ preventScroll: true }); }
+  } else if (wantRole === 'elder') {
+    if (elderAlive) location.replace('elder.html');
+    else { setRole('elder', true); uid.focus({ preventScroll: true }); }
+  } else if (elderAlive && (last === 'elder' || !a)) {
     location.replace('elder.html');
   } else if (a) {
-    location.replace('admin.html');
-  } else if (e && SY.elderById(e.id)) {
+    location.replace('admin.html' + (location.hash || ''));
+  } else if (elderAlive) {
     location.replace('elder.html');
   } else {
     uid.focus();
   }
+
+  /* 扫码进来时先把「演示模式」的提示亮出来，不然看到的还是那句要编号的说明 */
+  if (DEMO && !wantRole) setRole(role, true);
 })();

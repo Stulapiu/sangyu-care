@@ -4,7 +4,7 @@
 (function () {
   'use strict';
 
-  const ses = SY.requireRole('admin');
+  const ses = SY.requireRole('admin', 'index.html?role=admin' + (location.hash || ''));
   if (!ses) return;
 
   const $ = s => document.querySelector(s);
@@ -1078,6 +1078,252 @@
   }
 
   /* ============================================================
+     智能体研判 · 把近期工单交给 DeepSeek 读一遍
+     ------------------------------------------------------------
+     走本机 8124 服务的 /analyze（asr-relay/asr_server.py）：
+     服务端持密钥，浏览器不碰 Key，断网/服务没起时这里明确报错，不静默降级。
+     ============================================================ */
+  const AI_CACHE = 'SY_AI_INSIGHT_V1';
+  const AI = { status: 'idle', data: null, err: '', at: 0, days: 7, sig: '', model: '', cost: 0 };
+
+  /* 线上静态托管（https 且非本机/局域网）：没有本机研判服务，
+     改为载入预先生成好的示例结果，保证陌生访客点开也能看到完整面板。 */
+  function hostedPublic() {
+    try {
+      return location.protocol === 'https:' && window.Speech && Speech.pageIsLocal && !Speech.pageIsLocal();
+    } catch (e) { return false; }
+  }
+
+  function aiEndpoint() {
+    let ep = 'http://localhost:8124/asr';
+    try { ep = (Speech.loadConfig() || {}).endpoint || ep; } catch (e) { }
+    return String(ep).replace(/\/asr\/?$/, '') + '/analyze';
+  }
+
+  function aiCollect(days) {
+    const since = Date.now() - days * 86400000;
+    const ts = SY.tickets()
+      .filter(t => (t.createdAt || 0) >= since)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, 60)
+      .map(t => ({
+        id: t.id, elderName: t.elderName, building: t.building, unit: t.unit,
+        type: t.type, urgency: t.urgency, status: t.status,
+        created: SY.fmtTime(t.createdAt, true), content: t.content
+      }));
+    const es = SY.elders().map(e => {
+      const tags = e.tags || [];
+      return {
+        name: e.name, age: e.age, building: e.building, unit: e.unit,
+        livingAlone: tags.indexOf('独居') >= 0, health: tags, careLevel: e.careLevel
+      };
+    });
+    return { tickets: ts, elders: es, days: days };
+  }
+
+  function aiSigOf(payload) {
+    return payload.tickets.length + '|' + (payload.tickets[0] ? payload.tickets[0].id : '-');
+  }
+
+  function aiSaveCache() {
+    try {
+      localStorage.setItem(AI_CACHE, JSON.stringify({
+        data: AI.data, at: AI.at, sig: AI.sig, days: AI.days,
+        model: AI.model, cost: AI.cost
+      }));
+    } catch (e) { }
+  }
+
+  function aiLoadCache() {
+    try {
+      const c = JSON.parse(localStorage.getItem(AI_CACHE) || 'null');
+      if (c && c.data) {
+        AI.data = c.data; AI.at = c.at || 0; AI.sig = c.sig || '';
+        AI.days = c.days || 7; AI.model = c.model || ''; AI.cost = c.cost || 0;
+        AI.status = 'done';
+      }
+    } catch (e) { }
+  }
+
+  function aiBodyHTML() {
+    const p = aiCollect(AI.days);
+    const sig = aiSigOf(p);
+    const stale = AI.status === 'done' && AI.sig && AI.sig !== sig;
+
+    if (AI.status === 'loading') {
+      return '<div class="ai-loading"><span class="ai-dots"><i></i><i></i><i></i></span>' +
+        '<div class="tx">智能体正在读 <b>' + p.tickets.length + ' 张工单</b>和 <b>' +
+        p.elders.length + ' 份档案</b>，逐条比对重复诉求、楼栋聚集和沉默时间……<br>' +
+        '<span style="color:var(--slate-l)">通常 10–20 秒，这一段时间足够它把每句话都过一遍</span></div></div>';
+    }
+
+    if (AI.status === 'error') {
+      return '<div class="ai-err"><b>研判没有跑起来</b>' + esc(AI.err) +
+        '<div style="margin-top:7px;color:var(--slate)">' +
+        '常见原因：本机 8124 服务没启动（双击「一键启动」）、服务端没配 DeepSeek 密钥、网络不通。' +
+        '</div></div>' +
+        '<div class="ai-foot"><button class="ai-btn" data-ai-run="1">再试一次</button></div>';
+    }
+
+    if (!AI.data) {
+      return '<div class="ai-idle">' +
+        '<div class="tx">规则引擎能算出「谁报得多」，但算不出<b>「这几次凑在一起意味着什么」</b>。' +
+        '交给智能体：把近 ' + AI.days + ' 天的工单原话和老人档案一起读，' +
+        '给出<b>个体风险、楼栋共性、今天先办哪一单</b>。</div>' +
+        '<button class="ai-btn" data-ai-run="1">' + I('spark', 15) + ' 让智能体读一遍</button>' +
+        '</div>';
+    }
+
+    const d = AI.data;
+    const risks = d.risks || [];
+    const patterns = d.patterns || [];
+    const prio = d.priority || [];
+    const sug = d.suggestions || [];
+
+    const colRisks = '<div class="ai-col hot"><h5><span class="dot"></span>个体风险 · ' + risks.length + '</h5>' +
+      (risks.length ? risks.map(r =>
+        '<div class="ai-item"><div class="t">' + esc(r.elder) +
+        '<span class="lv' + (r.level === '高' ? '' : ' mid') + '">' + esc(r.level) + '</span></div>' +
+        '<div class="d">' + esc(r.reason) + '</div>' +
+        '<div class="a">' + esc(r.action) + '</div></div>').join('')
+        : '<div class="ai-item"><div class="d">本期没有发现需要单独盯的人。</div></div>') +
+      '</div>';
+
+    const colPat = '<div class="ai-col warm"><h5><span class="dot"></span>楼栋共性 · ' + patterns.length + '</h5>' +
+      (patterns.length ? patterns.map(x =>
+        '<div class="ai-item"><div class="t">' + esc(x.title) + '</div>' +
+        '<div class="d">' + esc(x.detail) + '</div>' +
+        '<div class="a">' + esc(x.action) + '</div></div>').join('')
+        : '<div class="ai-item"><div class="d">暂未发现集中出现的同类问题。</div></div>') +
+      '</div>';
+
+    const colPrio = '<div class="ai-col cool"><h5><span class="dot"></span>今天先办 · ' + prio.length + '</h5>' +
+      (prio.length ? prio.map((x, i) =>
+        '<div class="ai-item"><div class="t"><span style="color:var(--info)">' + (i + 1) + '.</span>' +
+        '<span class="k" style="margin:0;font-size:11px">' + esc(x.id) + '</span></div>' +
+        '<div class="d">' + esc(x.why) + '</div></div>').join('')
+        : '<div class="ai-item"><div class="d">暂无需要插队的工单。</div></div>') +
+      '</div>';
+
+    const sugHTML = sug.length
+      ? '<div style="background:rgba(255,255,255,.72);border:1px solid var(--line-2);border-radius:13px;padding:11px 14px">' +
+        '<h5 style="font-size:11.5px;letter-spacing:.06em;color:var(--slate-l);font-weight:700;margin-bottom:8px">' +
+        '社区层面可以马上做的三件事</h5>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">' +
+        sug.map((s, i) =>
+          '<div style="display:flex;gap:7px;font-size:12px;line-height:1.72;color:var(--ink-2)">' +
+          '<b style="color:var(--amber);flex:none;font-family:var(--mono,ui-monospace)">0' + (i + 1) + '</b>' +
+          '<span>' + esc(s) + '</span></div>').join('') +
+        '</div></div>'
+      : '';
+
+    return '<div class="ai-result">' +
+      '<div class="ai-lead">' + esc(d.overview || '') + '</div>' +
+      '<div class="ai-cols">' + colRisks + colPat + colPrio + '</div>' +
+      sugHTML +
+      '<div class="ai-foot">' +
+      '<span>' + (AI.model ? 'DeepSeek · ' + esc(AI.model) : '大模型') +
+      '　·　读 ' + (d.tickets || 0) + ' 张工单' +
+      (AI.cost ? '　·　' + AI.cost + ' 秒' : '') +
+      (AI.at ? '　·　生成于 ' + SY.fromNow(AI.at) : '') + '</span>' +
+      '<span class="sp"></span>' +
+      (stale ? '<span style="color:var(--amber-d)">工单有更新</span>' : '') +
+      '<button class="ai-btn ghost" data-ai-run="1" style="padding:7px 13px;font-size:12px">重新研判</button>' +
+      '</div></div>';
+  }
+
+  function bindAi(root) {
+    const box = root.querySelector('#aiBody');
+    if (!box) return;
+    const btn = box.querySelector('[data-ai-run]');
+    if (!btn) return;
+    btn.addEventListener('click', () => {
+      if (AI.status === 'loading') return;
+      AI.status = 'loading';
+      box.innerHTML = aiBodyHTML();
+      bindAi(root);
+
+      const payload = aiCollect(AI.days);
+      const t0 = Date.now();
+
+      /* 线上演示版：不请求本机服务，1.6 秒后载入示例研判 */
+      if (hostedPublic()) {
+        const paint = () => {
+          const b = root.querySelector('#aiBody');
+          if (b) { b.innerHTML = aiBodyHTML(); bindAi(root); }
+          const hd = root.querySelector('.ai-panel .panel-hd');
+          const old = hd && hd.querySelector('.tag');
+          if (old) old.outerHTML = aiTagHTML();
+        };
+        setTimeout(() => {
+          fetch('assets/data/analyze-sample.json', { cache: 'no-store' })
+            .then(r => r.json())
+            .then(j => {
+              if (!j || !j.ok) throw new Error('示例结果读取失败');
+              AI.data = j.data;
+              AI.status = 'done';
+              AI.at = Date.now();
+              AI.sig = aiSigOf(payload);
+              AI.model = j.model || '示例';
+              AI.cost = j.elapsed ? Math.round(j.elapsed) : 12;
+              UI.toast('已载入示例研判结果', 'ok');
+            })
+            .catch(e => {
+              AI.status = 'error';
+              AI.err = String((e && e.message) || e);
+            })
+            .then(paint);
+        }, 1600);
+        return;
+      }
+
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, 150000);
+
+      fetch(aiEndpoint(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(r => r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status })))
+        .then(j => {
+          clearTimeout(timer);
+          if (!j || !j.ok) throw new Error((j && j.error) || '研判服务没有返回结果');
+          AI.data = j.data;
+          AI.status = 'done';
+          AI.at = Date.now();
+          AI.sig = aiSigOf(payload);
+          AI.model = j.model || '';
+          AI.cost = Math.max(1, Math.round((Date.now() - t0) / 1000));
+          aiSaveCache();
+          UI.toast('智能体研判完成 · ' + AI.cost + ' 秒', 'ok');
+        })
+        .catch(e => {
+          clearTimeout(timer);
+          AI.status = 'error';
+          AI.err = e && e.name === 'AbortError'
+            ? '等待超时（150 秒）。模型可能正忙，稍后再试。'
+            : String((e && e.message) || e);
+        })
+        .then(() => {
+          const b = root.querySelector('#aiBody');
+          if (b) { b.innerHTML = aiBodyHTML(); bindAi(root); }
+          // 右上角状态标签同步（原来是初始渲染时写死的）
+          const hd = root.querySelector('.ai-panel .panel-hd');
+          const old = hd && hd.querySelector('.tag');
+          if (old) old.outerHTML = aiTagHTML();
+        });
+    });
+  }
+
+  function aiTagHTML() {
+    if (AI.status === 'loading') return '<span class="tag tag--amber">研判中</span>';
+    if (AI.status === 'error') return '<span class="tag tag--red">失败</span>';
+    if (AI.status === 'done') return '<span class="tag tag--green">已生成</span>';
+    return '<span class="tag">未运行</span>';
+  }
+
+  /* ============================================================
      研判预警
      ============================================================ */
   function renderInsights(root) {
@@ -1168,10 +1414,18 @@
 
     root.innerHTML =
       '<div class="stats">' + summary.map(x => statCard(x)).join('') + '</div>' +
+      '<div class="panel ai-panel" style="margin-bottom:14px">' +
+      '<div class="panel-hd"><div><h3>' + I('spark', 15) + '智能体研判 · 近 ' + AI.days + ' 天</h3>' +
+      '<div class="sub">把这段时间的工单原话和老人档案一起读，找出人和楼栋的问题</div></div>' +
+      aiTagHTML() + '</div>' +
+      '<div class="panel-bd"><div id="aiBody">' + aiBodyHTML() + '</div></div>' +
+      '</div>' +
       '<div class="grid-a" style="align-items:start">' +
       '<div style="display:flex;flex-direction:column;gap:14px">' + personalPanel + multiPanel + '</div>' +
       '<div style="display:flex;flex-direction:column;gap:14px">' + seasonPanel + clusterPanel + policyPanel + '</div>' +
       '</div>';
+
+    bindAi(root);
 
     root.querySelectorAll('[data-elder]').forEach(b => b.addEventListener('click', () => openProfile(b.dataset.elder)));
     root.querySelectorAll('[data-visit]').forEach(b => b.addEventListener('click', () => {
@@ -1207,6 +1461,7 @@
     const cfg = Speech.loadConfig();
     const on = Speech.isConfigured();
     const dcfg = Dify.loadConfig();
+    const dst = Dify.status();
 
     root.innerHTML =
       '<div class="grid-2" style="align-items:start">' +
@@ -1233,23 +1488,27 @@
       '</div></div></div>' +
 
       '<div>' +
-      '<div class="panel"><div class="panel-hd"><div><h3>智能体服务</h3><div class="sub">诉求研判调用的 Dify 工作流</div></div>' +
-      '<span class="tag ' + (Dify.isConfigured() ? 'tag--green' : 'tag--amber') + '">' +
-      (Dify.isConfigured() ? '已接入' : '未接入') + '</span></div>' +
+      '<div class="panel"><div class="panel-hd"><div><h3>智能体服务</h3><div class="sub">诉求研判工作流（本机 Dify / 本机研判节点）</div></div>' +
+      '<span class="tag ' + (dst.code === 'on' ? 'tag--green' : 'tag--amber') + '">' + dst.text + '</span></div>' +
       '<div class="panel-bd">' +
       '<div style="display:grid;grid-template-columns:1fr;gap:12px">' +
-      '<div class="field"><label>Dify 服务地址</label>' +
+      '<div class="field"><label>工作流服务地址</label>' +
       '<input class="input" id="g_base" placeholder="http://localhost:8080" value="' + esc(dcfg.baseUrl) + '"></div>' +
       '<div class="field"><label>应用 API Key</label>' +
       '<input class="input" id="g_key" type="password" placeholder="app-xxxxxxxxxxxx" value="' + esc(dcfg.apiKey) + '"></div>' +
       '</div>' +
+      '<div style="margin-top:10px;font-size:11.5px;line-height:1.8;color:' + (dst.code === 'on' ? 'var(--slate-l)' : 'var(--neg)') + '">' +
+      '当前状态：<b>' + dst.text + '</b>　' + esc(dst.why) + '</div>' +
+      '<div id="g_live" style="margin-top:2px;font-size:11.5px;line-height:1.8;color:var(--slate-l)">正在检测研判节点…</div>' +
       '<div style="margin-top:12px;padding:12px 14px;background:var(--paper);border:1px dashed var(--line);border-radius:10px;font-size:11.5px;line-height:1.8;color:var(--slate)">' +
-      '未填写时，老人端使用本地规则做分类与定级，页面功能不受影响。' +
-      '填入 Key 后，老人说的每句话都会交给智能体研判，确认页会多出「智能体建议」一栏。' +
+      '地址填本机 Dify（http://localhost:8080），Key 用 Dify 应用页的 API Key；' +
+      'Dify 没启动、或 Key 失效时，会自动回退到本机 8124 研判节点，演示不会中断。' +
+      '启用后，老人说的每句话都会交给智能体研判，确认页会多出「智能体建议」一栏。' +
       '</div>' +
       '<div style="display:flex;gap:9px;margin-top:14px;flex-wrap:wrap">' +
       '<button class="btn btn--amber btn--sm" id="g_save">保存并启用</button>' +
       '<button class="btn btn--ghost btn--sm" id="g_test">测试研判</button>' +
+      '<button class="btn btn--ghost btn--sm" id="g_restore">恢复默认并测试</button>' +
       '<button class="btn btn--ghost btn--sm" id="g_off">关闭智能体</button>' +
       '</div>' +
       '<div id="g_result" style="font-size:11.5px;color:var(--slate-l);margin-top:10px;line-height:1.8"></div>' +
@@ -1280,7 +1539,7 @@
       '<div class="panel" style="margin-top:14px"><div class="panel-hd"><div><h3>关于</h3></div></div>' +
       '<div class="panel-bd" style="font-size:11.5px;color:var(--slate-l);line-height:1.9">' +
       '桑榆智援 · 社区养老诉求智能体<br>郑州大学首届 AI 智能体创新应用大赛 · 参赛原型<br>' +
-      '当前版本仍在开发中，前端与智能体接口尚未完成联调。' +
+      '语音识别、手写识别与诉求研判均已联调；档案、工单与统计数据为模拟脱敏数据。' +
       '</div></div>' +
       '</div></div>';
 
@@ -1299,6 +1558,52 @@
       UI.toast('已关闭智能体，老人端改用本地规则研判', 'ok');
       renderSettings(root);
     });
+    /* 误点「关闭智能体」或把 Key 清空后，这里一键回到出厂配置，
+       免得下次演示卡在「未接入」上找不到原因。 */
+    $('#g_restore').addEventListener('click', () => {
+      Dify.saveConfig({
+        enabled: true,
+        baseUrl: Dify.DEFAULTS.baseUrl,
+        apiKey: Dify.DEFAULTS.apiKey
+      });
+      renderSettings(root);
+      const box = $('#g_result');
+      if (box) { box.textContent = '已恢复默认配置，正在测试…'; }
+      Dify.judge({ text: '家里厨房的水管漏水了，地上都是水，我一个人弄不了', elder: SY.elders()[0] })
+        .then(r => {
+          const b = $('#g_result');
+          if (!b) return;
+          b.innerHTML = r
+            ? '<b style="color:var(--pos)">恢复成功，研判正常</b>　类型：' + esc(r.type) + '　紧急：' + esc(r.urgency)
+            : '<b style="color:var(--neg)">配置已恢复，但仍调不通</b>　确认 8080 或 8124 有一个在跑。';
+        });
+    });
+
+    /* 实测本机研判节点：不看配置，直接问服务活没活。
+       这一行才是「真的能用吗」的答案，localStorage 里有没有字符串不代表服务在。 */
+    (function probe() {
+      const box = $('#g_live');
+      if (!box) return;
+      const fb = (Dify.FALLBACK_BASE || 'http://localhost:8124').replace(/\/+$/, '');
+      if (location.protocol === 'https:' && !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
+        box.textContent = '实测：线上静态版没有本机研判节点，老人端走内置规则。';
+        return;
+      }
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tm = setTimeout(() => { if (ac) ac.abort(); }, 3000);
+      fetch(fb + '/health', { signal: ac ? ac.signal : undefined })
+        .then(r => r.json())
+        .then(h => {
+          clearTimeout(tm);
+          box.innerHTML = h && h.workflow
+            ? '<b style="color:var(--pos)">实测：本机研判节点 8124 可用</b>　（Dify 不在时自动走它，约 2–3 秒出结果）'
+            : '<b style="color:var(--neg)">实测：8124 在跑，但没配 DeepSeek 密钥</b>　研判会回落本地规则';
+        })
+        .catch(() => {
+          clearTimeout(tm);
+          box.innerHTML = '<b style="color:var(--neg)">实测：本机研判节点 8124 没响应</b>　先双击「一键启动.bat」';
+        });
+    })();
     $('#g_test').addEventListener('click', () => {
       const box = $('#g_result');
       if (!Dify.isConfigured()) { box.textContent = '请先填写服务地址与 API Key，再点保存。'; return; }
@@ -1483,11 +1788,12 @@
         .then(ok => {
           if (!ok) return;
           SY.logout('admin');
-          location.replace('index.html');
+          location.replace('index.html?role=admin');
         });
     });
 
     if (!location.hash) location.replace('#dashboard');
+    aiLoadCache();
     render();
 
     /* ---------- 跨标签页实时同步 ----------

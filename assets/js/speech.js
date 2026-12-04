@@ -68,8 +68,19 @@
        离线  → 安静地退回原型演示，绝不报错、绝不白屏
      ---------------------------------------------------- */
   let relayOk = null;          // null=还没探过  true=在线  false=离线
+
+  /* 线上静态托管（https 且非本机/局域网）：本机中继不可能连得上，
+     浏览器也不允许 https 页面访问 http://localhost，探测只会刷一堆报错。
+     直接判定离线，走「原型演示」。 */
+  function hostedPublic() {
+    try {
+      return location.protocol === 'https:' && !pageIsLocal();
+    } catch (e) { return false; }
+  }
+
   function probe() {
     const c = loadConfig();
+    if (hostedPublic()) { relayOk = false; return Promise.resolve(false); }
     if (!c.endpoint) { relayOk = false; return Promise.resolve(false); }
     const base = c.endpoint.replace(/\/asr\/?$/, '');
     return fetch(base + '/health', { cache: 'no-store' })
@@ -135,10 +146,18 @@
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         reject(new Error('当前浏览器不支持麦克风采集')); return;
       }
-      navigator.mediaDevices.getUserMedia({ audio: true }).then(s => {
+      /* 单声道 + 关回声消除/降噪：老人说话轻、停顿多，降噪容易把字头吃掉 */
+      const AC = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+      navigator.mediaDevices.getUserMedia({ audio: AC }).then(s => {
         stream = s;
         chunks = [];
-        try { recorder = new MediaRecorder(s); } catch (e) { reject(e); return; }
+        let mr = null;
+        try {
+          mr = new MediaRecorder(s, { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 64000 });
+        } catch (e) {
+          try { mr = new MediaRecorder(s); } catch (e2) { reject(e2); return; }
+        }
+        recorder = mr;
         recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
         recorder.start();
         resolve();
@@ -301,7 +320,9 @@
     /* ---- 选路：中继 > 浏览器原生识别 > 演示 ---- */
     const env = micEnv();
     let mode = 'mock';
-    if (cfg.provider !== 'mock') {
+    // 线上托管时不用浏览器原生识别：陌生人点开就要授权麦克风，拒绝后流程就断了，
+    // 不如直接走原型演示，点一下就能看到完整链路。
+    if (!hostedPublic() && cfg.provider !== 'mock') {
       if (realMode()) mode = 'relay';
       else if (env.browserASR) mode = 'browser';
     }
@@ -385,7 +406,7 @@
   }
 
   /* ---------------- 手写识别 ----------------
-     链路：canvas 待 base64 → 本机中继 /hw → DeepSeek 视觉模型 → 文字
+     链路：canvas 导出 → 本机中继 /hw → 腾讯云手写 OCR（失败回退 DeepSeek）→ 文字
      密钥放在 asr-relay/config.json，不进前端。
      ---------------------------------------------------- */
   function pageIsLocal() {
@@ -417,7 +438,15 @@
         fd.append('image', blob, 'handwriting.png');
         const headers = {};
         if (cfg.handwritingKey) headers['Authorization'] = 'Bearer ' + cfg.handwritingKey;
-        const res = await fetch(ep, { method: 'POST', headers, body: fd });
+        /* 个别图模型会想十几秒，加个上限，别让按钮一直转 */
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 32000) : null;
+        let res;
+        try {
+          res = await fetch(ep, { method: 'POST', headers, body: fd, signal: ctrl ? ctrl.signal : undefined });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
         const data = await res.json().catch(() => null);
         const text = ((data && data.text) || '').trim();
         if (res.ok && data && data.ok !== false && text) {

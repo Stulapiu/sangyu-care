@@ -696,8 +696,28 @@
     try { localStorage.removeItem(keyOf(r)); sessionStorage.removeItem(keyOf(r)); } catch (e) {}
     try { localStorage.removeItem(KEY_LAST); } catch (e) {}
   }
+  /* 演示直通：链接带 ?demo=1 时，用演示账号自动登录。
+     现场答辩不用当众输工号和密码，扫码看演示的人也不用。
+     数据全是模拟脱敏的，这个开关只省掉登录这一步，不涉及真实信息。 */
+  function demoLogin(role) {
+    let want = false;
+    try { want = new URLSearchParams(location.search).get('demo') === '1'; } catch (e) {}
+    if (!want) return null;
+    if (role === 'admin') {
+      const a = D.accounts.admin;
+      return login(a.id, a.password, 'admin', true);
+    }
+    const e = db.elders[0];
+    if (!e || !e.password) return null;
+    return login(e.id, e.password, 'elder', true);
+  }
+
   function requireRole(role, fallback) {
-    const s = session(role);
+    let s = session(role);
+    if (!s) {
+      demoLogin(role);            // 演示直通；失败就照旧跳登录页
+      s = session(role);
+    }
     if (!s || s.role !== role) { location.replace(fallback || 'index.html'); return null; }
     if (role === 'elder' && !elderById(s.id)) { location.replace('index.html'); return null; }
     return s;

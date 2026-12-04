@@ -4,7 +4,7 @@
 (function () {
   'use strict';
 
-  const ses = SY.requireRole('elder');
+  const ses = SY.requireRole('elder', 'index.html?role=elder' + (location.hash || ''));
   if (!ses) return;
 
   const elder = SY.elderById(ses.id);
@@ -95,6 +95,10 @@
 
   function resetToIdle() {
     setStage('idle');
+    aiPending = false;
+    aiSeq++;
+    if (aiSettle) { const f = aiSettle; aiSettle = null; f(); }
+    aiWait = null;
     stateMain.textContent = '点一下这个圆，就能说话';
     stateSub.textContent = '说清楚是啥事、在哪个屋就行';
     liveText.innerHTML = '';
@@ -185,7 +189,62 @@
   /* ---------------- 识别确认 ---------------- */
   let aiResult = null;      // 智能体研判结果
   let aiSeq = 0;            // 防止旧请求覆盖新结果
+  let aiPending = false;    // 研判进行中（确认页要显示「正在研判」，提交前要等一下）
+  let aiWait = null;        // 研判完成的 Promise，提交按钮用它等结果
+  let aiSettle = null;      // 上述 Promise 的 resolve
+
+  /* 给提交按钮留一个「等研判」的把手：8 秒兜底放行，防止请求挂住把按钮锁死 */
+  function armAiWait() {
+    let done = false;
+    aiWait = new Promise(res => {
+      aiSettle = () => { if (!done) { done = true; res(); } };
+      setTimeout(aiSettle, 8000);
+    });
+  }
+  let polishSeq = 0;        // 同音字校正的请求序号
   let confirmCtx = null;    // 当前确认页的上下文
+
+  /* 本机识别服务地址（同音字校正与研判都挂在这个服务上） */
+  function relayBase() {
+    try {
+      const c = window.Speech && Speech.loadConfig ? Speech.loadConfig() : null;
+      const ep = (c && c.endpoint) || 'http://localhost:8124/asr';
+      return ep.replace(/\/asr\/?$/, '');
+    } catch (e) { return 'http://localhost:8124'; }
+  }
+
+  /* 同音字校正：识别结果里「关门/楼税」这类同音错字，交给智能体按上下文改回来。
+     只改字，不改句式；接口不可用时静默跳过，老人端不受影响。 */
+  function polishText(text, seq) {
+    /* 线上静态托管连不到本机中继，跳过校正，别让控制台刷报错 */
+    try {
+      if (location.protocol === 'https:' && window.Speech && Speech.pageIsLocal && !Speech.pageIsLocal()) {
+        return Promise.resolve(null);
+      }
+    } catch (e) {}
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, 6000);
+    return fetch(relayBase() + '/polish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text }),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(r => r.json()).then(d => {
+      clearTimeout(timer);
+      return seq === polishSeq ? d : null;
+    }).catch(() => { clearTimeout(timer); return null; });
+  }
+
+  function showPolishNote(info) {
+    const box = $('#polishNote');
+    if (!box) return;
+    if (!info) { box.hidden = true; return; }
+    $('#pnCount').textContent = info.fixes.length;
+    $('#pnOrig').textContent = '识别原文：' + info.orig;
+    $('#pnOrig').hidden = true;
+    $('#pnToggle').textContent = '看原文';
+    box.hidden = false;
+  }
 
   function paintConfirm() {
     if (!confirmCtx) return;
@@ -224,6 +283,11 @@
     if (ai && ai.suggest) {
       html += '<div class="row" style="grid-column:1/-1"><span class="k">智能体建议</span>' +
         '<span class="v">' + esc(ai.suggest) + '</span></div>';
+    } else if (aiPending) {
+      /* 研判要 2–3 秒。先占位，让「正在研判」可见，
+         否则观众看到的是确认页上压根没有这一栏，以为没接智能体。 */
+      html += '<div class="row" style="grid-column:1/-1"><span class="k">智能体建议</span>' +
+        '<span class="v" style="color:var(--slate-l)">正在研判…</span></div>';
     }
     if (ai && ai.missing && ai.missing.length) {
       html += '<div class="row" style="grid-column:1/-1"><span class="k">还需要补</span>' +
@@ -244,6 +308,14 @@
 
     confirmCtx = { cls, fill, staff };
     aiResult = null;
+    /* 从确认页第一帧就占位：同音字校正 + 研判加起来要 1–3 秒，
+       中间这段真空期如果不占位，观众会以为这一栏根本不存在。 */
+    aiPending = !!(window.Dify && Dify.isConfigured());
+    aiWait = null;
+    if (aiSettle) { const f = aiSettle; aiSettle = null; f(); }
+    if (aiPending) armAiWait();
+    polishSeq++;
+    showPolishNote(null);
 
     $('#saidText').textContent = pendingText;
     paintConfirm();
@@ -252,27 +324,92 @@
     stateSub.textContent = '';
     setStage('confirm');
 
-    // 智能体研判：配置了 Dify 才调用，失败或超时自动退回本地规则
-    if (window.Dify && Dify.isConfigured()) {
-      const seq = ++aiSeq;
-      stateSub.textContent = '智能体正在核对…';
-      Dify.judge({ text: pendingText, elder: elder }).then(r => {
-        if (seq !== aiSeq) return;          // 已经换了新的一次录入
-        if (!r) { stateSub.textContent = ''; return; }
-        aiResult = r;
+    const seq = polishSeq;
+
+    // ① 先校正同音字：改完再用校正后的句子去做研判，避免「楼税」这类错字带偏分类
+    polishText(pendingText, seq).then(d => {
+      if (seq !== polishSeq) return pendingText;
+      if (d && d.ok && d.changed && d.text && d.text !== pendingText) {
+        showPolishNote({ orig: pendingText, fixes: d.fixes || [] });
+        pendingText = d.text;
+        $('#saidText').textContent = pendingText;
+        // 类型、地点等信息跟着校正后的句子重算
+        const c2 = SY.classify(pendingText);
+        const f2 = SY.autoFill(pendingText, elder);
+        confirmCtx = { cls: c2, fill: f2, staff: SY.staffById(SY.assigneeFor(c2.type)) };
         paintConfirm();
-        stateSub.textContent = '智能体已核对，可以直接改上面的话';
+        stateSub.textContent = '已按上下文改正 ' + (d.fixes || []).length + ' 处同音字';
+      }
+      return pendingText;
+    }).then(text => {
+      if (seq !== polishSeq) return;
+      if (!(window.Dify && Dify.isConfigured())) return;
+      // ② 智能体研判：失败或超时自动退回本地规则
+      aiPending = true;
+      if (!aiWait) armAiWait();
+      paintConfirm();                       // 先把「正在研判…」显示出来
+      stateSub.textContent = stateSub.textContent || '智能体正在核对…';
+      const aseq = ++aiSeq;
+      Dify.judge({ text: text, elder: elder }).then(r => {
+        if (aseq === aiSeq && seq === polishSeq) {
+          if (r) {
+            aiResult = r;
+            paintConfirm();
+            stateSub.textContent = '智能体已核对，可以直接改上面的话';
+          } else {
+            paintConfirm();
+            stateSub.textContent = '智能体没响应，已按本地规则判定';
+          }
+        }
+      }).then(() => {
+        if (aseq !== aiSeq) return;          // 已被新的一次识别取代，别动新流程的把手
+        aiPending = false;
+        paintConfirm();
+        if (aiSettle) { const f = aiSettle; aiSettle = null; f(); }
       });
-    }
+    });
   }
+
+  $('#pnToggle').addEventListener('click', () => {
+    const o = $('#pnOrig');
+    o.hidden = !o.hidden;
+    $('#pnToggle').textContent = o.hidden ? '看原文' : '收起原文';
+  });
 
   $('#retryBtn').addEventListener('click', () => {
     aiSeq++;                                 // 作废进行中的研判
+    polishSeq++;                             // 作废进行中的校正
     resetToIdle();
     startListening();
   });
 
+  let submitting = false;
   $('#submitTicketBtn').addEventListener('click', () => {
+    if (submitting) return;
+    const btn = $('#submitTicketBtn');
+    /* 老人手快，确认页一出现就点「就这样报」，此时研判往往还在路上（2–4 秒）。
+       等它一下（最多 4 秒），别让第一条工单丢了智能体建议。 */
+    if (aiPending && aiWait) {
+      submitting = true;
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '智能体正在核对…';
+      const race = Promise.race([
+        aiWait,
+        new Promise(res => setTimeout(res, 4000))
+      ]);
+      race.then(() => {
+        submitting = false;
+        btn.disabled = false;
+        btn.textContent = old;
+        doSubmit();
+      });
+      return;
+    }
+    doSubmit();
+  });
+
+  function doSubmit() {
     const text = ($('#saidText').innerText || '').trim();
     if (!text) { UI.toast('内容不能为空', 'err'); return; }
     const ai = aiResult;
@@ -285,7 +422,7 @@
       ai: ai                                   // 交给 store 做「有效 / 疑似无效」初筛
     });
     showDone(t, ai);
-  });
+  }
 
   function showDone(t, ai) {
     setStage('done');
@@ -307,6 +444,19 @@
 
   $('#btnSpeakAgain').addEventListener('click', () => {
     Speech.speak($('#doneSay').textContent);
+  });
+
+  /* 成功页停留后要能接着报下一件。
+     原来 done 阶段把麦克风圆整个隐藏了，老人退不回去，只能刷新页面。 */
+  $('#btnNewReport').addEventListener('click', () => {
+    Speech.stopSpeak();
+    pendingText = '';
+    confirmCtx = null;
+    aiResult = null;
+    resetToIdle();
+    const card = $('#voiceCard');
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    UI.toast('再按一下话筒，就能说下一件事', 'ok');
   });
   $('#btnGoProgress').addEventListener('click', () => {
     $('#progressCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -586,7 +736,7 @@
         '<div class="ph">在这里写字</div></div>' +
         '<div class="hw-tools"><button class="link-btn" id="hwClear">擦掉重写</button>' +
         '<span class="grow"></span><span class="tag" id="hwBadge">笔画识别</span></div>' +
-        '<p class="hw-note">写完点「认一下」，由 DeepSeek 视觉模型辨认笔迹（需本机启动识别服务）。</p>' +
+        '<p class="hw-note">写完点「认一下」，由手写识别服务辨认笔迹；认出来以后会自动校正同音字（需本机启动识别服务）。</p>' +
         '</div>',
       footer: '<button class="btn btn--ghost" data-close>取消</button><button class="btn btn--amber" id="hwGo">认一下</button>',
       onMount(api) {
@@ -631,6 +781,31 @@
         cv.addEventListener('touchmove', move, { passive: false });
         cv.addEventListener('touchend', up);
 
+        /* 画布只有笔迹、没有底色：导出前铺一层白纸，否则透明 PNG 会被模型当成黑底 */
+        function exportPNG() {
+          const off = document.createElement('canvas');
+          off.width = cv.width; off.height = cv.height;
+          const o = off.getContext('2d');
+          o.fillStyle = '#FFFFFF';
+          o.fillRect(0, 0, off.width, off.height);
+          o.drawImage(cv, 0, 0);
+          return off.toDataURL('image/png');
+        }
+
+        /* 笔迹太少时模型只能瞎猜，先拦一道 */
+        function inkPixels() {
+          const w = 240, h = Math.max(1, Math.round(240 * cv.height / cv.width));
+          const c = document.createElement('canvas');
+          c.width = w; c.height = h;
+          const o = c.getContext('2d');
+          o.fillStyle = '#FFFFFF'; o.fillRect(0, 0, w, h);
+          o.drawImage(cv, 0, 0, w, h);
+          const d = o.getImageData(0, 0, w, h).data;
+          let n = 0;
+          for (let i = 0; i < d.length; i += 4) { if (d[i] < 190) n++; }
+          return n;
+        }
+
         api.el.querySelector('#hwClear').addEventListener('click', () => {
           ctx.clearRect(0, 0, cv.width, cv.height);
           dirty = false; box.classList.remove('written');
@@ -638,16 +813,23 @@
 
         api.el.querySelector('#hwGo').addEventListener('click', async () => {
           if (!dirty) { UI.toast('还没写呢', 'err'); return; }
+          if (inkPixels() < 600) { UI.toast('字有点少，再多写几个字', 'warn'); return; }
           const btn = api.el.querySelector('#hwGo');
-          btn.disabled = true; btn.textContent = '正在认字…';
+          btn.disabled = true;
+          let sec = 0;
+          btn.textContent = '正在认字…';
+          const tick = setInterval(() => { sec++; btn.textContent = '正在认字…' + sec + 's'; }, 1000);
           try {
-            const res = await Speech.recognizeHandwriting(cv.toDataURL('image/png'));
+            const res = await Speech.recognizeHandwriting(exportPNG());
             api.close();
             if (res.simulated) UI.toast('识别未接通，已改用示例文字：' + (res.error || ''), 'warn');
             setTimeout(() => buildConfirm(res.text, '手写'), 180);
           } catch (err) {
+            const msg = (err && err.name === 'AbortError') ? '认字超时了，再试一次' : ('识别失败：' + err.message);
+            UI.toast(msg, 'err');
+          } finally {
+            clearInterval(tick);
             btn.disabled = false; btn.textContent = '认一下';
-            UI.toast('识别失败：' + err.message, 'err');
           }
         });
         setTimeout(() => api.el.querySelector('#hwGo').focus(), 100);
@@ -814,7 +996,7 @@
       .then(ok => {
         if (!ok) return;
         SY.logout('elder'); Speech.stopSpeak();
-        location.replace('index.html');
+        location.replace('index.html?role=elder');
       });
   });
 

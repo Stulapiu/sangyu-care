@@ -15,15 +15,16 @@
 
   const CFG_KEY = 'SY_DIFY_CFG_V1';
 
-  /* 公开演示版：不内置任何 API Key。
-     想看真实 AI 研判，在「社区端 → 设置」里填自己的 Dify 地址与 Key；
-     不填也能完整走流程——研判自动降级为本地规则，只是不显示「AI 研判」标记。 */
+  /* 指向本机 Dify（docker compose 起的 Dify 1.9，nginx 监听 8080）。
+     若 Dify 没起，自动回退到 asr-relay 内置的同协议节点（localhost:8124），
+     演示不会因为 Docker 没开而卡住。 */
   const DEFAULTS = {
     enabled: true,
-    baseUrl: '',        // 例：http://localhost:8080（Dify 服务地址，不含 /v1）
-    apiKey: '',         // 例：app-xxxxxxxx（Dify 应用的 API Key）
+    baseUrl: 'http://localhost:8080',                 // 本机 Dify 服务
+    apiKey: 'app-jsL8ioYE3GFuBYsbDXbRpVZ9',           // Dify 应用 Key（桑榆智援 · 诉求研判）
     timeout: 20000
   };
+  const FALLBACK_BASE = 'http://localhost:8124';       // Dify 未启动时的同协议节点
 
   function loadConfig() {
     try {
@@ -41,6 +42,16 @@
   function isConfigured() {
     const c = loadConfig();
     return !!(c.enabled && c.baseUrl && c.apiKey);
+  }
+
+  /* 给设置页用的三态：已接入 / 已关闭 / 缺 Key。
+     「未接入」这种一句话判断，看不出是自己点了关闭还是 Key 被清空了。 */
+  function status() {
+    const c = loadConfig();
+    if (!c.enabled) return { code: 'off', text: '已关闭', why: '手动关闭了智能体，老人端走本地规则' };
+    if (!c.baseUrl) return { code: 'bad', text: '缺地址', why: '工作流服务地址为空' };
+    if (!c.apiKey) return { code: 'bad', text: '缺 Key', why: '应用 API Key 为空' };
+    return { code: 'on', text: '已接入', why: c.baseUrl };
   }
 
   /* Dify 工作流对外约定的字段，允许缺省。
@@ -62,11 +73,15 @@
     const urgency = URGENCIES.indexOf(obj.urgency) >= 0 ? obj.urgency : '一般';
     const tags = Array.isArray(obj.tags) ? obj.tags.slice(0, 4).map(String) : [];
     /* valid 允许三种写法：布尔、'true'/'false' 字符串、1/0。
-       工作流没给就返回 undefined，交给 store.js 的本地规则兜底。 */
+       本机 8124 节点会给 valid，Dify 里的工作流目前没这一栏（只给 type/suggest），
+       所以缺省时按「有明确分类 + 给出建议」推断为有效，否则交回本地规则。 */
     let valid;
     if (typeof obj.valid === 'boolean') valid = obj.valid;
     else if (obj.valid === 'true' || obj.valid === 1) valid = true;
     else if (obj.valid === 'false' || obj.valid === 0) valid = false;
+    else if (obj.valid === undefined || obj.valid === null) {
+      valid = (type !== '其他' && !!(obj.suggest || obj.summary)) ? true : undefined;
+    }
     return {
       type,
       urgency,
@@ -102,10 +117,18 @@
     const cfg = loadConfig();
     if (!isConfigured()) return Promise.resolve(null);
 
+    /* 线上静态托管（https 且非本机/局域网）没有本机 Dify，
+       直接交给 store.js 的本地规则，既不用等 20 秒超时，也不刷报错。 */
+    try {
+      const h = location.hostname;
+      const localHost = h === 'localhost' || h === '127.0.0.1' || h === '[::1]'
+        || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+      if (location.protocol === 'https:' && !localHost) return Promise.resolve(null);
+    } catch (e) {}
+
     const text = String((payload && payload.text) || '').trim();
     if (!text) return Promise.resolve(null);
 
-    const url = cfg.baseUrl.replace(/\/+$/, '') + '/v1/workflows/run';
     const body = {
       inputs: {
         text: text,
@@ -115,21 +138,39 @@
       user: 'elder-' + ((payload.elder && payload.elder.id) || 'demo')
     };
 
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, cfg.timeout || 20000);
+    /* 一次完整尝试：连不上、超时、非 2xx（Key 错 / 工作流没发布）都算失败，
+       交给上层决定是否回退到本机 8124 节点。
+       注意不能复用同一个 AbortController——一旦 abort，后续请求会立刻失败。 */
+    function attempt(base, withAuth) {
+      const c = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const t = setTimeout(() => { if (c) c.abort(); }, cfg.timeout || 20000);
+      const headers = { 'Content-Type': 'application/json' };
+      /* 本机 8124 节点校验的是自己的本地密钥，跟 Dify 应用 Key 不是同一个东西，
+         拿 Dify 的 Key 去请求会 401。本地节点只监听 127.0.0.1，不带鉴权即可。 */
+      if (withAuth) headers['Authorization'] = 'Bearer ' + cfg.apiKey;
+      return fetch(base.replace(/\/+$/, '') + '/v1/workflows/run', {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(body),
+        signal: c ? c.signal : undefined
+      }).then(res => {
+        clearTimeout(t);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }, err => { clearTimeout(t); throw err; });
+    }
 
-    return fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + cfg.apiKey
-      },
-      body: JSON.stringify(body),
-      signal: ctrl ? ctrl.signal : undefined
-    }).then(res => {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }).then(json => {
+    const primary = cfg.baseUrl.replace(/\/+$/, '');
+    const fallback = FALLBACK_BASE.replace(/\/+$/, '');
+    const first = attempt(primary, primary !== fallback);
+    const chain = primary === fallback
+      ? first
+      : first.catch(err => {
+          console.warn('[Dify] 主服务不可用（' + err.message + '），回退本机 8124 研判节点');
+          return attempt(fallback, false);
+        });
+
+    return chain.then(json => {
       const outputs = (json && json.data && json.data.outputs) || {};
       let raw = outputs.result;
       if (typeof raw === 'string') {
@@ -139,14 +180,12 @@
     }).catch(err => {
       console.warn('[Dify] 研判失败，已降级为本地规则：', err.message);
       return null;
-    }).then(out => {
-      clearTimeout(timer);
-      return out;
     });
   }
 
   global.Dify = {
-    loadConfig, saveConfig, isConfigured, judge, profileText,
+    loadConfig, saveConfig, isConfigured, judge, profileText, status,
+    DEFAULTS, FALLBACK_BASE,
     TYPES, URGENCIES
   };
 })(window);
