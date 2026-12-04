@@ -21,7 +21,7 @@
   const DEFAULTS = {
     enabled: true,
     baseUrl: 'http://localhost:8080',                 // 本机 Dify 服务
-    apiKey: 'app-jsL8ioYE3GFuBYsbDXbRpVZ9',           // Dify 应用 Key（桑榆智援 · 诉求研判）
+    apiKey: '',                                        // 线上版不含研判服务，留空（本机版另有配置）
     timeout: 20000
   };
   const FALLBACK_BASE = 'http://localhost:8124';       // Dify 未启动时的同协议节点

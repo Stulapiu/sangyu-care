@@ -1100,17 +1100,30 @@
     return String(ep).replace(/\/asr\/?$/, '') + '/analyze';
   }
 
+  /* 现场录入但没写入工单库的条目：只在本次研判里出现，研判完即清空，
+     避免「演示数据」被悄悄写进真实库。 */
+  let LIVE_TMP = [];
+
   function aiCollect(days) {
     const since = Date.now() - days * 86400000;
-    const ts = SY.tickets()
+    const real = SY.tickets()
       .filter(t => (t.createdAt || 0) >= since)
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-      .slice(0, 60)
       .map(t => ({
         id: t.id, elderName: t.elderName, building: t.building, unit: t.unit,
         type: t.type, urgency: t.urgency, status: t.status,
         created: SY.fmtTime(t.createdAt, true), content: t.content
       }));
+    const tmp = LIVE_TMP.map((x, i) => {
+      const e = SY.elderById(x.eid) || {};
+      return {
+        id: 'LIVE-' + (i + 1), elderName: e.name || '—',
+        building: e.building || '', unit: e.unit || '',
+        type: '其他', urgency: '一般', status: '待接单',
+        created: SY.fmtTime(Date.now(), true), content: x.text
+      };
+    });
+    const ts = tmp.concat(real).slice(0, 60);
     const es = SY.elders().map(e => {
       const tags = e.tags || [];
       return {
@@ -1235,15 +1248,21 @@
   function bindAi(root) {
     const box = root.querySelector('#aiBody');
     if (!box) return;
-    const btn = box.querySelector('[data-ai-run]');
-    if (!btn) return;
-    btn.addEventListener('click', () => {
-      if (AI.status === 'loading') return;
-      AI.status = 'loading';
-      box.innerHTML = aiBodyHTML();
-      bindAi(root);
+    /* 空态 / 错误态 / 结果态都可能有「让智能体读一遍 / 再试一次 / 重新研判」，全部绑上 */
+    box.querySelectorAll('[data-ai-run]').forEach(btn =>
+      btn.addEventListener('click', () => runAi(root)));
+  }
 
-      const payload = aiCollect(AI.days);
+  /* 触发一次研判。抽成独立函数，是因为「现场录入研判」要复用同一条链路：
+     同样的 payload 组装、同样的渲染、同样的状态标签同步。 */
+  function runAi(root) {
+    const box = root.querySelector('#aiBody');
+    if (!box || AI.status === 'loading') return;
+    AI.status = 'loading';
+    box.innerHTML = aiBodyHTML();
+    bindAi(root);
+
+    const payload = aiCollect(AI.days);
       const t0 = Date.now();
 
       /* 线上演示版：不请求本机服务，1.6 秒后载入示例研判 */
@@ -1306,6 +1325,7 @@
             : String((e && e.message) || e);
         })
         .then(() => {
+          if (AI.status === 'done') LIVE_TMP = [];   // 临时条目只生效一次
           const b = root.querySelector('#aiBody');
           if (b) { b.innerHTML = aiBodyHTML(); bindAi(root); }
           // 右上角状态标签同步（原来是初始渲染时写死的）
@@ -1313,6 +1333,97 @@
           const old = hd && hd.querySelector('.tag');
           if (old) old.outerHTML = aiTagHTML();
         });
+  }
+
+  /* ============================================================
+     现场录入研判（演示用）
+     ------------------------------------------------------------
+     真实场景里研判读的是日积月累的工单；现场没有那个时间，
+     这里可以补录几条，让评委看到「新数据进来 -> 结论跟着变」。
+     ============================================================ */
+  function openLiveAnalyze(root) {
+    if (hostedPublic()) {
+      UI.toast('线上静态版没有研判服务，请在本机演示环境使用', 'err');
+      return;
+    }
+    const elders = SY.elders();
+    const opts = sel => elders.map(e =>
+      '<option value="' + e.id + '"' + (e.id === sel ? ' selected' : '') + '>' +
+      esc(e.name) + ' · ' + esc(e.building) + '</option>').join('');
+
+    const rowHTML = (eid, txt) =>
+      '<div class="live-row" style="display:grid;grid-template-columns:176px 1fr 30px;gap:9px;align-items:center;margin-bottom:9px">' +
+      '<select class="select" data-eid>' + opts(eid) + '</select>' +
+      '<input class="input" data-etext placeholder="老人原话，例如：家里水管漏水，地上都是水" value="' + esc(txt || '') + '">' +
+      '<button class="icon-btn" data-del title="删掉这行">' + I('close', 14) + '</button></div>';
+
+    /* 三条预填样例：分属不同楼栋、不同类型，方便一眼看出「聚集」 */
+    const seed = [
+      [elders[1] && elders[1].id, '家里暖气片不热，晚上屋里冷得睡不着'],
+      [elders[2] && elders[2].id, '楼下装修吵了一周，中午没法休息'],
+      [elders[3] && elders[3].id, '想去医院复查，一个人不敢去，也没人陪']
+    ];
+
+    const m = UI.modal({
+      title: '现场录入研判',
+      sub: '补录几条新诉求，智能体会连同现有工单一起读，重新给出个体风险、楼栋共性与今日优先',
+      size: 'lg',
+      body:
+        '<div style="font-size:12.5px;line-height:1.9;color:var(--slate);margin-bottom:14px;padding:11px 13px;background:var(--paper);border:1px dashed var(--line);border-radius:10px">' +
+        '演示通道：平研判读的是工单库，这里可以直接补几条，看结论怎么变。' +
+        '勾选「写入工单」后这几条会真的进库，预警列表与统计同步更新（<b>设置 → 重置演示数据</b> 可还原）；' +
+        '不勾选则只参与本次研判，库里不留痕。' +
+        '</div>' +
+        '<div id="liveRows">' + seed.map(x => rowHTML(x[0], x[1])).join('') + '</div>' +
+        '<button class="btn btn--ghost btn--sm" id="liveAdd">' + I('plus', 13) + ' 再加一条</button>' +
+        '<label style="display:flex;align-items:center;gap:8px;margin-top:16px;font-size:12.5px;color:var(--slate);cursor:pointer">' +
+        '<input type="checkbox" id="liveWrite" checked style="width:15px;height:15px;accent-color:#C08A2E">' +
+        '同时写入演示工单（预警、统计一起变）</label>',
+      footer:
+        '<button class="btn btn--ghost" data-close>取消</button>' +
+        '<button class="btn btn--amber" id="liveGo">' + I('spark', 14) + ' 开始研判</button>'
+    });
+
+    const rows = m.body.querySelector('#liveRows');
+    const bindDel = () => rows.querySelectorAll('[data-del]').forEach(b =>
+      b.addEventListener('click', () => {
+        if (rows.children.length <= 1) { UI.toast('至少留一条', 'err'); return; }
+        b.closest('.live-row').remove();
+      }));
+    bindDel();
+
+    m.body.querySelector('#liveAdd').addEventListener('click', () => {
+      rows.insertAdjacentHTML('beforeend', rowHTML(elders[0] && elders[0].id, ''));
+      bindDel();
+    });
+
+    /* footer 不在 modal-bd 里，得从整个弹窗找 */
+    m.el.querySelector('#liveGo').addEventListener('click', () => {
+      const items = Array.from(rows.querySelectorAll('.live-row')).map(r => ({
+        eid: r.querySelector('[data-eid]').value,
+        text: (r.querySelector('[data-etext]').value || '').trim()
+      })).filter(x => x.text);
+      if (!items.length) { UI.toast('先写一条诉求再研判', 'err'); return; }
+
+      const write = m.body.querySelector('#liveWrite').checked;
+      m.close();
+
+      if (write) {
+        items.forEach(x => SY.createTicket({
+          elderId: x.eid, content: x.text, source: '其他', note: '现场录入 · 演示研判'
+        }));
+        LIVE_TMP = [];
+        updateBadges();
+        AI.status = 'idle'; AI.data = null; AI.sig = '';
+        go('insights');            // 预警列表、统计卡一起刷新
+      } else {
+        LIVE_TMP = items;          // 只进本次研判的 payload
+        AI.status = 'idle'; AI.data = null; AI.sig = '';
+      }
+
+      const view = document.getElementById('view') || root;
+      runAi(view);
+      UI.toast('已提交 ' + items.length + ' 条，智能体开始研判…', 'ok');
     });
   }
 
@@ -1417,7 +1528,10 @@
       '<div class="panel ai-panel" style="margin-bottom:14px">' +
       '<div class="panel-hd"><div><h3>' + I('spark', 15) + '智能体研判 · 近 ' + AI.days + ' 天</h3>' +
       '<div class="sub">把这段时间的工单原话和老人档案一起读，找出人和楼栋的问题</div></div>' +
-      aiTagHTML() + '</div>' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+      aiTagHTML() +
+      '<button class="btn btn--ghost btn--sm" id="liveAnalyzeBtn" title="现场录入几条新诉求，立刻交给智能体研判">' +
+      I('edit', 13) + ' 现场录入研判</button></div></div>' +
       '<div class="panel-bd"><div id="aiBody">' + aiBodyHTML() + '</div></div>' +
       '</div>' +
       '<div class="grid-a" style="align-items:start">' +
@@ -1426,6 +1540,9 @@
       '</div>';
 
     bindAi(root);
+
+    const lb = root.querySelector('#liveAnalyzeBtn');
+    if (lb) lb.addEventListener('click', () => openLiveAnalyze(root));
 
     root.querySelectorAll('[data-elder]').forEach(b => b.addEventListener('click', () => openProfile(b.dataset.elder)));
     root.querySelectorAll('[data-visit]').forEach(b => b.addEventListener('click', () => {
@@ -1539,7 +1656,8 @@
       '<div class="panel" style="margin-top:14px"><div class="panel-hd"><div><h3>关于</h3></div></div>' +
       '<div class="panel-bd" style="font-size:11.5px;color:var(--slate-l);line-height:1.9">' +
       '桑榆智援 · 社区养老诉求智能体<br>郑州大学首届 AI 智能体创新应用大赛 · 参赛原型<br>' +
-      '语音识别、手写识别与诉求研判均已联调；档案、工单与统计数据为模拟脱敏数据。' +
+      '语音识别、手写识别与诉求研判均已联调；档案、工单与统计数据为模拟脱敏数据。<br>' +
+      '<span style="opacity:.7">构建版本 2026.12.04-d</span>' +
       '</div></div>' +
       '</div></div>';
 
